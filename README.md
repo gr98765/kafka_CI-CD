@@ -1,215 +1,117 @@
-# Fintech Transaction Pipeline
-
-An event-driven transaction processing service. Incoming transactions are published to
-Kafka, stored exactly as received by a background consumer, then cleaned (fixed,
-de-duplicated or quarantined) and run through two fraud rules in Postgres. A small dashboard shows the live results. The whole pipeline is tested and
-built automatically on every push via GitHub Actions.
-
 ## Architecture
 
 ```
-POST /transactions  →  Kafka topic "transactions"  →  consumer  →  raw_payments (as received)
-                                                                         │
-                                                         python -m app.clean (sql/clean.sql)
-                                                                ┌────────┴─────────┐
-                                                                ▼                  ▼
-                                                  payments_clean + flags   payments_quarantine
-                                                                │              (with reason)
-                                                                ▼
-                                                GET /transactions  →  dashboard (/)
+ POST /transactions           Kafka topic                      Postgres
+ ┌─────────────┐   202    ┌────────────────┐   ┌───────────┐   ┌──────────────┐
+ │ API         │ ───────▶ │ "transactions" │──▶│ Consumer  │──▶│ raw_payments │  (as received)
+ │ (FastAPI)   │          │ 3 partitions   │   │           │   └──────┬───────┘
+ └─────────────┘          └────────────────┘   └─────┬─────┘          │
+                                                     │ bad message    │ python -m app.clean
+                                                     ▼                │ (sql/clean.sql)
+                                          ┌────────────────────┐      ▼
+                                          │ payments.dead-     │   ┌──────────────────┐   ┌─────────────────────┐
+                                          │ letter topic       │   │ payments_clean   │   │ payments_quarantine │
+                                          └────────────────────┘   │ + fraud flags    │   │ (with a reason)     │
+                                                                   └────────┬─────────┘   └─────────────────────┘
+                                                                            │
+                                              ┌─────────────────────────────┼───────────────────────┐
+                                              ▼                             ▼                       ▼
+                                      Fraud rules (SQL)            Dashboard (GET /)      Model training
+                                      over $1,000, or 7th+                                  (offline,
+                                      payment in 180 s                                      scikit-learn)
 ```
 
-- **FastAPI** (`app/main.py`) accepts **any JSON object** on `POST /transactions` and publishes it
-  to Kafka as sent (202). It only rejects a body that is not a JSON object at all (422).
-  Amount, timestamp and ID problems are the clean step's job, not the API's.
-- **Raw layer**: the consumer stores every message in `raw_payments` (payload as JSONB, arrival
-  time, Kafka partition and offset). A Kafka re-delivery (same partition and offset) is stored once;
-  a message that is not a JSON object goes to the `payments.dead-letter` topic.
-- **Clean layer** (`sql/clean.sql`, run by `python -m app.clean`) rebuilds two tables from raw:
-  - `payments_clean`: amounts like `"$12.50"` / `"12.50"` fixed; ISO, epoch and
-    `YYYY-MM-DD HH:MM:SS` timestamps normalized to UTC; `account_id` trimmed and uppercased;
-    currency uppercased; duplicate `payment_id`s removed (first arrival kept).
-  - `payments_quarantine`: records that cannot be fixed, with a `reason`: `missing_payment_id`,
-    `missing_account_id`, `bad_amount`, `non_positive_amount`, `currency_not_usd`, `bad_timestamp`.
-    Nothing is silently dropped: every raw row is kept, quarantined, or a later copy of a kept
-    `payment_id` (the step prints all three counts).
-- **Fraud rules** run on `payments_clean` by event time: amount over $1000.00 (`reason = 'amount'`),
-  and the 7th-or-later payment by one account within 180 seconds (`reason = 'velocity'`).
-  Thresholds live in `app/main.py`. Everything is in US dollars; no currency conversion.
-- **Dashboard** (`static/index.html`) polls `GET /transactions` (latest `payments_clean` rows)
-  every 3 seconds, so new payments appear after the next clean step.
-
-## Running locally
-
-```bash
-docker compose up --build
-```
-
-Postgres is published on host port **5433** (not the default 5432), because 5432 is often
-already taken by a locally installed Postgres. Inside the compose network the services still
-talk to `postgres:5432`; only connections from your machine (e.g. `psql -h localhost -p 5433`,
-or the `scripts/` tools, which default to `DB_PORT=5433`) use the new port.
-
-Then:
-- Dashboard: http://localhost:8000
-- API docs (Swagger): http://localhost:8000/docs
-- Submit a test transaction:
-
-```bash
-curl -X POST http://localhost:8000/transactions \
-  -H "Content-Type: application/json" \
-  -d '{"account_id": "acct_123", "merchant": "Amazon", "amount": 1500, "location": "Tucson, AZ"}'
-```
-
-Then run the clean step (`docker compose exec consumer python -m app.clean`, or
-`DB_PORT=5433 python -m app.clean` from the host). That amount is over $1000, so the dashboard
-shows it as `flagged`.
-
-Existing database volume? The init script only runs on a fresh volume; apply the new tables with
-`docker exec -i kafka_ci-cd-postgres-1 psql -U fintech -d transactions_db < db-init-script.sql`
-(every statement is idempotent).
-
-## Measuring the pipeline
-
-```bash
-python -m scripts.replay        # POST data/synthetic/payments_raw.jsonl (mess included)
-DB_PORT=5433 python -m app.clean
-python -m scripts.clean_score   # cleaning vs. mess_log.csv, accounting, rules comparison
-python -m scripts.score         # rules comparison + velocity thresholds -> results/rules_comparison.md
-python -m scripts.train_model   # models vs. rules on days 26-30 -> results/model_comparison.md
-```
-
-`scripts/train_model.py` (needs `pip install -r requirements-dev.txt`) builds features from
-`payments_clean` using only each account's earlier payments, trains logistic regression and gradient
-boosting on days 1-21, picks each threshold on days 22-25 so its false alarms per legit payment match
-the rules' on the test window, and scores days 26-30. The model with the best validation average
-precision is saved to `models/fraud_model.joblib` (git-ignored; re-run the script to recreate it).
-
-### Larger evaluation (3 seeds, ~550K payments each)
-
-```bash
-python -m generator.generate --out data/large    --accounts 5000 --days 60 --seed 1   # also large_s2/s3, seeds 2/3
-python -m scripts.larger_eval load --seed 1        # COPY into schema eval_s1 (dropped and recreated)
-python -m scripts.larger_eval evaluate --seed 1    # one process per seed -> results/larger_eval/seed1.json
-python -m scripts.larger_eval sql-speed --seed 1   # velocity + daily summary, before/after an index
-python -m scripts.larger_eval report               # all seeds -> results/larger_eval.md
-```
-
-Each seed gets its own schema (`eval_s1`..`eval_s3`), bulk-loaded with COPY from the generator's clean
-file, so the app's tables are untouched. Split by day: train 1-36, validation 37-46, test 47-60. It
-compares the fixed rules, hand-tuned rules (velocity limit 5, plus 5+ payments under $5 in 3 minutes),
-logistic regression and gradient boosting, with each model's threshold set on validation to match the
-fixed rules' validation false alarms. Payments are held as numpy arrays (about 400 MB peak per seed);
-a test checks the array version gives the same recall, precision and false alarms as the
-one-object-per-payment version.
-
-### Load test and freshness
-
-Needs the whole stack (`docker compose up -d`) and `pip install -r requirements-dev.txt`.
-
-```bash
-python -m scripts.report reset       # empty raw_payments, payments_clean, payments_quarantine
-locust -f scripts/locustfile.py --headless --host http://localhost:8000 -u 50 -r 10 -t 2m --csv results/locust
-python -m scripts.report summary     # req/s, p50/p95/p99, failures; then sent vs stored, lost, duplicated
-python -m scripts.freshness          # 20 single payments: seconds from POST until in raw_payments
-```
-
-Every Locust request is a record sampled from `data/synthetic/payments_raw.jsonl` with a fresh
-`payment_id`; users send back-to-back with no wait. `summary` waits for the consumer to drain before
-counting. The API replies after handing the payment to Kafka, so its latency measures the hand-off,
-not saving to Postgres. Numbers depend on the machine and Docker's memory limit; both reports print it.
-
-## Running tests
-
-```bash
-pip install -r requirements-dev.txt   # requirements.txt + scikit-learn for the model tests
-DISABLE_KAFKA_CONSUMER=1 pytest -v
-```
-
-Tests use mocks for Kafka. The SQL tests (clean step, raw layer) need a real Postgres: set
-`TEST_DB_HOST` (and `TEST_DB_PORT=5433` against the compose database); each test runs in its own
-throwaway schema. Without it they are skipped (CI sets `REQUIRE_DB_TESTS=1`, so they must run).
-Lint with the same ruff as CI: `pip install ruff==0.17.4 && ruff check .`.
-
-## Crash test
-
-`python -m scripts.kill_test` replays a slice of the synthetic data, SIGKILLs the consumer at
-several points (25%, 50%, 75% by default), restarts it, and prints raw rows stored at the kill,
-messages re-delivered after the restart and ignored, and final sent / stored / lost / duplicated
-in `raw_payments`.
-
-It then does one more run with duplicate protection **off**, using the `DEDUP_DISABLED=1` test
-switch on the consumer: plain `INSERT` (no `ON CONFLICT`) into `raw_payments_nodedup`, a copy of
-the raw table without the (partition, offset) unique key (it gets a plain, non-unique index on
-`payment_id` so the script's counts stay fast), to show how many duplicates re-delivery
-would create. The script
-sets and resets the switch itself (`DEDUP_DISABLED=1 docker compose up -d consumer`, then back to
-`0`). It is for this experiment only: never set it in normal operation. The real `raw_payments`
-table is not touched while it is on.
-
-## CI/CD
-
-`.github/workflows/ci.yml` runs on every push/PR to `main`:
-1. Installs dependencies
-2. Lints with `ruff`
-3. Validates the Kubernetes manifests in `k8s/` with kubeconform (no cluster needed)
-4. Runs the pytest suite
-5. Builds the Docker image (proves it packages correctly)
-
-A second job, `k8s-smoke`, runs the pipeline on Kubernetes (next section).
-
-## Kubernetes (CI only)
-
-The cluster is a **throwaway one-node [kind](https://kind.sigs.k8s.io/) cluster on a GitHub
-Actions runner**, created and deleted by the `k8s-smoke` job on every run. Nothing here is a
-production setup: Kafka and Postgres are single copies with small memory settings and no
-persistent disk. It does not run on the laptop (not enough memory).
-
-```
- GitHub runner
- ┌───────────────────────────── kind cluster (1 node) ─────────────────────────────┐
- │                                                                                  │
- │  Job create-topics ──(once: "transactions", 3 partitions)──▶ Deployment kafka    │
- │                                                                  ▲     │         │
- │  Deployment api (1) ──── POST /transactions ─────────────────────┘     │         │
- │        ▲                                                               ▼         │
- │        │                                     Deployment consumer (1, scaled 0-3) │
- │        │                                                               │         │
- │        │                                        Deployment postgres ◀──┘         │
- │        │                                         (raw_payments)  ▲               │
- └────────┼─────────────────────────────────────────────────────────┼───────────────┘
-  127.0.0.1:8080 (port-forward svc/api)            127.0.0.1:5432 (port-forward svc/postgres)
-          └──────────────── python -m scripts.k8s_smoke ─────────────┘
-```
-
-| File | What it is |
+| Part | What it does |
 |---|---|
-| `k8s/configmap.yaml` | Kafka and Postgres addresses, topic name and partitions, fraud thresholds |
-| `k8s/kafka.yaml`, `k8s/postgres.yaml` | Single-copy Kafka (KRaft, 384 MB heap) and Postgres, CI only |
-| `k8s/topic-job.yaml` | One-off Job that creates the topic with 3 partitions |
-| `k8s/api.yaml` | API Deployment (HTTP probes, limits) and its Service |
-| `k8s/consumer.yaml` | Consumer Deployment; probes check a heartbeat file (`app/healthcheck.py`) |
+| API (`app/main.py`) | Accepts a payment, hands it to Kafka, replies at once |
+| Kafka | Holds payments safely while the consumer works; 3 partitions so up to 3 consumers can share the load |
+| Consumer (`app/consumer.py`) | Saves every message as received; a re-delivered message is ignored; bad messages go to the dead-letter topic |
+| Clean step (`sql/clean.sql`) | Fixes amounts, timestamps, IDs and duplicates; quarantines what can't be fixed |
+| Fraud rules | Flag over $1,000, or the 7th or later payment by one account within 180 s |
+| Model (`scripts/train_model.py`) | Learns fraud from earlier payments; evaluated offline |
 
-The `k8s-smoke` job creates the cluster, builds and loads the image, starts Kafka and Postgres,
-runs the topic Job, starts the API and the consumer, and waits until every Deployment and pod is
-ready (printing `kubectl get pods,svc`). All Services are ClusterIP: the runner reaches the API and
-Postgres through background `kubectl port-forward`s, restarted if they drop, and checked (API
-`/health`, a Postgres connection) before the test starts. Then it runs `python -m scripts.k8s_smoke`:
 
-1. **Smoke**: 500 payments with 1 consumer; prints sent / stored / lost / duplicated.
-2. **Backlog**: 10,000 payments sent while the consumer is scaled to 0, then the consumer is
-   scaled to 1 (and, in a second run, to 3); prints the seconds until all are stored. Tables are
-   emptied between runs.
-3. **Recovery**: 3 consumers, 10,000 payments, one consumer pod deleted once a third are stored;
-   prints how long until the backlog is back where it was, plus lost / duplicated.
+# Payments Fraud Pipeline
 
-The job fails if any accepted payment is lost. On failure it prints `kubectl describe` and logs
-(including the previous container, if it restarted) for the API and consumer pods and for any other
-pod that is not ready, plus the port-forward logs. The summary table also appears on the run's summary page.
+Simulated card payments flow through Kafka into Postgres, get cleaned in SQL, and are checked for fraud by two simple rules and by a trained model. Every result below is scored against a known answer key.
 
-## Known gotcha
+> **All payments are simulated** (see `generator/`). Fraud patterns and messy data are planted on purpose so every result can be scored. The scores show how the methods compare *on this data*, not how they would do on real fraud.
 
-`kafka-python` (2.0.2) is broken on Python 3.12 — it throws
-`ModuleNotFoundError: No module named 'kafka.vendor.six.moves'` on import. This project
-uses the maintained fork `kafka-python-ng` instead, which is a drop-in replacement (same
-`from kafka import ...` API) and works fine on 3.12.
+## Situation
+A payments company has to catch fraud as payments arrive. Simple rules ("over $1,000", "7 payments in 3 minutes") are easy to explain, but they miss a lot of fraud, and nothing says how much.
+
+## Task
+Build a pipeline that receives, saves and cleans payments and flags fraud. Test whether a trained model beats the rules, and show the pipeline survives crashes and stays fast.
+
+## Action
+
+```mermaid
+flowchart LR
+    A["API<br/>(FastAPI)"] --> B["Kafka<br/>(3 partitions)"] --> C[Consumer] --> D[("raw_payments")]
+    D --> E["SQL clean step"]
+    E --> F[("payments_clean")]
+    E --> G[("payments_quarantine")]
+    F --> H["Fraud rules<br/>flag in Postgres"]
+    F -. offline .-> I["Model training<br/>(scikit-learn)"]
+```
+
+- **Saved safely:** every message is stored as received. A message re-delivered after a crash is ignored, so there are no duplicates. Bad messages go to a dead-letter topic.
+- **Cleaned in SQL:** fixes amounts like `"$12.50"`, mixed timestamp formats, padded IDs and duplicates. Records that cannot be fixed (non-USD currency, negative amount) go to a quarantine table with a reason.
+- **Rules:** flag any payment over $1,000; flag the 7th or later payment by one account within 180 seconds.
+- **Model:** gradient boosting, with logistic regression as a simple comparison (both scikit-learn). Clues come from earlier payments only: amount, hour, channel, country different from the account's home country, payments in the last 3 minutes and 1 hour, amount versus the account's usual, and seconds since the previous payment. Trained offline.
+- **Tested:** pytest, ruff, a Docker build, and a Kubernetes (kind) smoke test in GitHub Actions on every push.
+
+## Results
+
+### 1. Fraud caught: model vs rules
+
+![Fraud caught: model vs rules](docs/model_vs_rules.png)
+
+Test days only (days 47–60, never seen in training), mean of 3 runs (~556K simulated payments each):
+
+| | Fraud caught (range) | Flags that were real fraud | False alarms |
+|---|---|---|---|
+| Fixed rules ($1,000 / 7 in 3 min) | 37.4% (35.7–38.9) | 37.0% | 271 |
+| Hand-tuned rules | 54.7% (52.8–56.8) | 32.6% | 481 |
+| Logistic regression | 80.3% (74.9–83.2) | 56.5% | 262 |
+| **Gradient boosting** | **81.2%** (77.4–85.1) | 56.1% | 271 |
+
+- At the same number of false alarms (271 vs 271), the model catches **81% of fraud vs 37%** for the fixed rules.
+- Rules are better at one thing: the $1,000 rule catches 100% of big-amount fraud, the model 54%. The rules miss impossible-travel fraud entirely (0%), the model catches it (100%). In practice you would keep both.
+
+### 2. Pipeline results
+
+| Question | Result |
+|---|---|
+| Does saving survive a crash? | Consumer killed at 3 points on 5,921 payments: **0 lost, 0 duplicated**, absorbing 12–302 re-delivered messages. With duplicate protection switched off: 3–20 duplicates. |
+| What about messy data? | Payments rejected at ingestion: **727 → 0**. 3,235 malformed records fixed, 439 unfixable ones quarantined with a reason. Every record is accounted for. |
+| Is the fraud check fast? | With an index on (account, time) over 556K payments: **did not finish in 300 s → 5.8 s**. |
+| How fast is the API? | 50 users, 2 minutes, one laptop in Docker: 212–310 requests/s, p95 250–380 ms, 0 failures. The API replies after handing the payment to Kafka; under peak load saving to Postgres lagged by up to about 50 s. |
+| Does it run on Kubernetes? | In CI, a consumer pod deleted under load was replaced in 7.4 s and all 10,000 payments were stored. Scaling from 1 to 3 consumers did not help (7.4 s vs 7.9 s); the bottleneck is not found yet. |
+
+![Index speed-up](docs/index_speedup.png)
+
+## How the score is measured
+- **Data:** the generator makes about 556K payments per run (5,000 accounts, 60 days), under 1% fraud, every fraud payment labelled. Three runs with different random seeds.
+- **Split by date,** so the model never sees the future: train days 1–36, tune days 37–46, test days 47–60.
+- **Fair comparison:** each model's cutoff is set on the tuning days so its false alarms match the fixed rules'. The test days are used once, for the final score.
+- **Metrics:** *fraud caught* = share of fraud payments flagged. *Flags that were real fraud* = precision. *False alarms* = normal payments flagged.
+
+## Limits
+- The data is simulated, and the fraud follows four patterns I wrote (velocity burst, card testing, impossible travel, big amount). The scores are on those patterns.
+- The model is trained and evaluated offline. The running app flags with the two rules only.
+- The consumer saves one message at a time and is not tuned.
+- Kubernetes runs only in CI, on a throwaway cluster.
+- The live rules have no location check.
+
+## Run it
+Details are in [docs/RUNNING.md](docs/RUNNING.md). In short:
+
+```bash
+docker compose up --build                # API, Kafka, Postgres, consumer
+python -m generator.generate             # make the simulated data
+python -m scripts.replay                 # send it through the API
+python -m app.clean                      # clean it
+pip install -r requirements-dev.txt
+DISABLE_KAFKA_CONSUMER=1 pytest          # tests
+```

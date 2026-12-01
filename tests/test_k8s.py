@@ -11,8 +11,11 @@ from app import main
 from app.healthcheck import check
 from scripts.k8s_smoke import (
     catch_up_seconds,
+    cores_between,
     failures,
     make_records,
+    parse_consumer_stats,
+    parse_cpu_stat,
     total_lag,
     wait_for_api,
 )
@@ -111,6 +114,26 @@ def test_failures_flag_lost_payments_and_an_incomplete_smoke():
     assert failures({**ok, "stored": 499, "lost": 1}, [], None)[0].startswith("smoke")
     assert failures(ok, [{"replicas": 3, "lost": 2}], {"lost": 1}) == [
         "backlog with 3 replica(s): lost 2", "recovery: lost 1"]  # fmt: skip
+
+
+def test_cpu_stat_and_cores_between():
+    stat = parse_cpu_stat("usage_usec 2500000\nnr_periods 40\nnr_throttled 10\nthrottled_usec 99\n")
+    assert stat == {"usage_usec": 2500000, "nr_periods": 40, "nr_throttled": 10, "throttled_usec": 99}
+    assert parse_cpu_stat("cat: /sys/fs/cgroup/cpu.stat: No such file") == {}
+    # 1.5 CPU-seconds used over the 3 s from t=1 to t=4: half a core
+    samples = [(0.0, 0), (1.0, 500_000), (2.5, 1_200_000), (4.0, 2_000_000)]
+    assert cores_between(samples, 1.0, 4.0) == 0.5
+    assert cores_between(samples, 1.0, 9.0) is None  # no sample after the end
+
+
+def test_consumer_stats_reads_the_last_line():
+    log = (
+        "2026-11-14 INFO consumer starting\n"
+        "2026-11-14 INFO consumer-stats messages=10 insert_s=0.100 first_message_after_s=n/a\n"
+        "2026-11-14 INFO consumer-stats messages=500 insert_s=1.250 first_message_after_s=2.000\n"
+    )
+    assert parse_consumer_stats(log) == {"messages": 500, "insert_s": 1.25, "first_message_after_s": 2.0}
+    assert parse_consumer_stats("no stats yet") is None
 
 
 def test_api_wait_error_points_at_the_port_forward_not_docker_compose():

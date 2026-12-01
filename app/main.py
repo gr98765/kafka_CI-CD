@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -47,6 +48,39 @@ COLUMNS = [
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+class ConsumerStats:
+    """Cumulative time the consumer spends in each step, logged about every
+    STATS_SECONDS as one `consumer-stats` line (scripts/k8s_smoke.py reads the
+    last line of each pod). Totals since the process started, in seconds."""
+
+    STATS_SECONDS = 2.0
+    FIELDS = ("messages", "inserts", "db_commits", "insert_s", "db_commit_s", "kafka_commit_s", "poll_s")
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.first_message_at: float | None = None
+        self.last_log = 0.0
+        self.logged_messages = -1
+        for f in self.FIELDS:
+            setattr(self, f, 0 if not f.endswith("_s") else 0.0)
+
+    def line(self) -> str:
+        first = "n/a" if self.first_message_at is None else f"{self.first_message_at - self.started:.3f}"
+        parts = [f"{f}={getattr(self, f):.3f}" if f.endswith("_s") else f"{f}={getattr(self, f)}" for f in self.FIELDS]
+        return f"consumer-stats {' '.join(parts)} first_message_after_s={first}"
+
+    def maybe_log(self, idle: bool = False) -> None:
+        """Log when STATS_SECONDS have passed, or when idle with something new to report."""
+        now = time.monotonic()
+        changed = self.messages != self.logged_messages
+        if changed and (idle or now - self.last_log >= self.STATS_SECONDS):
+            log.info(self.line())
+            self.last_log, self.logged_messages = now, self.messages
+
+
+stats = ConsumerStats()
 
 
 # --- shared connections ------------------------------------------------------
@@ -147,15 +181,22 @@ def store_raw(conn, raw: bytes, partition: int, offset: int) -> str:
     Kafka re-delivery of a message that is already there."""
     record = parse_record(raw)
     with conn.cursor() as cur:
+        t0 = time.monotonic()
         cur.execute(
             RAW_INSERT_SQL,
             {"payload": json.dumps(record, allow_nan=False), "partition": partition, "offset": offset},
         )
-        if cur.fetchone() is None:
+        row = cur.fetchone()
+        stats.insert_s += time.monotonic() - t0
+        stats.inserts += 1
+        if row is None:
             conn.rollback()
             log.info("duplicate ignored: %s (%s/%s@%s)", record.get("payment_id"), TOPIC_NAME, partition, offset)
             return "duplicate"
+    t0 = time.monotonic()
     conn.commit()
+    stats.db_commit_s += time.monotonic() - t0
+    stats.db_commits += 1
     return "stored"
 
 
@@ -255,17 +296,25 @@ def consume_loop(stop: threading.Event) -> None:
         while not stop.is_set():
             heartbeat("consuming")
             try:
+                t0 = time.monotonic()
                 batches = consumer.poll(timeout_ms=1000)
+                stats.poll_s += time.monotonic() - t0
+                if batches and stats.first_message_at is None:
+                    stats.first_message_at = time.monotonic()
                 done = True
                 for messages in batches.values():
                     for msg in messages:
                         conn, done = _process_with_retry(conn, msg, stop)
+                        stats.messages += done
                         if not done:
                             break
                     if not done:
                         break
                 if batches and done:
+                    t0 = time.monotonic()
                     consumer.commit()
+                    stats.kafka_commit_s += time.monotonic() - t0
+                stats.maybe_log(idle=not batches)
             except Exception as exc:  # noqa: BLE001 - keep consuming; uncommitted messages come back
                 log.warning("consumer loop error (%s); continuing", exc)
                 stop.wait(RETRY_SECONDS)

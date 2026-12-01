@@ -101,6 +101,40 @@ def catch_up_seconds(samples: list[tuple[float, int, int]], t_event: float, marg
     return None
 
 
+def parse_cpu_stat(text: str) -> dict[str, int]:
+    """cgroup v2 cpu.stat ('usage_usec 123' lines) as a dict; empty if unreadable."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def parse_consumer_stats(log_text: str) -> dict[str, float] | None:
+    """The last `consumer-stats k=v ...` line of a consumer's log (cumulative totals), or None."""
+    lines = [x for x in log_text.splitlines() if "consumer-stats " in x]
+    if not lines:
+        return None
+    out = {}
+    for kv in lines[-1].split("consumer-stats ", 1)[1].split():
+        k, _, v = kv.partition("=")
+        with suppress(ValueError):
+            out[k] = float(v)
+    return out
+
+
+def cores_between(samples: list[tuple[float, int]], t_from: float, t_to: float) -> float | None:
+    """Average CPU cores used between t_from and t_to, from (time, cumulative usage_usec)
+    samples: the nearest sample at or before t_from and at or after t_to."""
+    before = [s for s in samples if s[0] <= t_from]
+    after = [s for s in samples if s[0] >= t_to]
+    if not before or not after or after[0][0] <= before[-1][0]:
+        return None
+    (t0, u0), (t1, u1) = before[-1], after[0]
+    return (u1 - u0) / 1e6 / (t1 - t0)
+
+
 def failures(smoke: dict, runs: list[dict], recovery: dict | None) -> list[str]:
     """Why the job should fail (empty list: pass)."""
     out = []
@@ -156,6 +190,101 @@ def kafka_lag() -> int | None:
                   "/opt/kafka/bin/kafka-consumer-groups.sh",
                   "--bootstrap-server", "localhost:9092", "--describe", "--group", GROUP, check=False)  # fmt: skip
     return total_lag(out)
+
+
+def pod_cpu_stat(pod: str) -> dict[str, int]:
+    """The container's cgroup v2 cpu.stat (usage, throttling); empty if it can't be read."""
+    return parse_cpu_stat(kubectl("exec", pod, "--", "cat", "/sys/fs/cgroup/cpu.stat", check=False))
+
+
+def postgres_pod() -> str:
+    return kubectl("get", "pods", "-l", "app=postgres", "-o", "jsonpath={.items[0].metadata.name}")
+
+
+class Sampler(threading.Thread):
+    """While a backlog run drains, about once a second: Postgres CPU (cgroup
+    cpu.stat), the consumers' connections to Postgres and what they are waiting
+    on (pg_stat_activity), and each consumer pod's CPU. kind has no
+    metrics-server, so `kubectl top` is not available; cpu.stat is what it reads."""
+
+    def __init__(self, t0: float) -> None:
+        super().__init__(daemon=True)
+        self.t0, self.stop = t0, threading.Event()
+        self.pg = postgres_pod()
+        self.pg_cpu: list[tuple[float, int]] = []
+        self.pod_cpu: dict[str, list[tuple[float, dict]]] = {}
+        self.conns: list[tuple[float, int, int]] = []  # (time, connections from consumers, of them active)
+        self.waits: dict[str, int] = {}
+        self.db = Db()
+
+    def run(self) -> None:
+        sql = ("SELECT state, coalesce(wait_event_type || ':' || wait_event, 'CPU') FROM pg_stat_activity "
+               "WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = ''"
+               " AND client_addr IS NOT NULL AND client_addr <> '127.0.0.1'")  # fmt: skip
+        while not self.stop.is_set():
+            now = time.monotonic() - self.t0
+            if usage := pod_cpu_stat(self.pg).get("usage_usec"):
+                self.pg_cpu.append((now, usage))
+            for pod in consumer_pods():
+                if stat := pod_cpu_stat(pod):
+                    self.pod_cpu.setdefault(pod, []).append((time.monotonic() - self.t0, stat))
+            with suppress(psycopg2.Error):
+                rows = self.db.query(sql)
+                active = [w for state, w in rows if state == "active"]
+                self.conns.append((now, len(rows), len(active)))
+                for w in active:
+                    self.waits[w] = self.waits.get(w, 0) + 1
+            self.stop.wait(1.0)
+        self.db.close()
+
+
+def consumer_report(pod: str, samples: list[tuple[float, dict]], t_from: float, t_to: float) -> dict:
+    usage = [(t, s.get("usage_usec", 0)) for t, s in samples]
+    first, last = samples[0][1], samples[-1][1]
+    periods = last.get("nr_periods", 0) - first.get("nr_periods", 0)
+    throttled = last.get("nr_throttled", 0) - first.get("nr_throttled", 0)
+    st = parse_consumer_stats(kubectl("logs", pod, check=False)) or {}
+    msgs = st.get("messages", 0) or 0
+
+    def per_msg_ms(key: str) -> float | None:
+        return st[key] / msgs * 1000 if msgs and key in st else None
+
+    return {
+        "pod": pod,
+        "cores": cores_between(usage, t_from, t_to),
+        "throttled_pct": 100 * throttled / periods if periods else None,
+        "messages": int(msgs),
+        "inserts": int(st.get("inserts", 0)),
+        "db_commits": int(st.get("db_commits", 0)),
+        "insert_ms_per_msg": per_msg_ms("insert_s"),
+        "db_commit_ms_per_msg": per_msg_ms("db_commit_s"),
+        "kafka_commit_ms_per_msg": per_msg_ms("kafka_commit_s"),
+        "insert_s": st.get("insert_s"),
+        "db_commit_s": st.get("db_commit_s"),
+        "kafka_commit_s": st.get("kafka_commit_s"),
+        "poll_s": st.get("poll_s"),
+    }
+
+
+def fmt(x: float | None, spec: str = ".2f") -> str:
+    return "n/a" if x is None else format(x, spec)
+
+
+def print_diagnosis(d: dict) -> None:
+    print(f"  start-up: first payment stored {fmt_s(d['startup_s'])} after the scale command "
+          f"(of {d['seconds']:.1f}s); after that {fmt(d['drain_s'], '.1f')}s to store the rest "
+          f"({fmt(d['drain_rate'], ',.0f')} payments/s)")  # fmt: skip
+    print(f"  postgres: {fmt(d['pg_cores'])} CPU cores on average while draining (limit 1); consumer "
+          f"connections {d['conns_max']} (active on average {fmt(d['active_mean'])})")  # fmt: skip
+    if d["waits"]:
+        total = sum(d["waits"].values())
+        top = ", ".join(f"{k} {100 * v / total:.0f}%" for k, v in sorted(d["waits"].items(), key=lambda kv: -kv[1])[:5])
+        print(f"  what active consumer connections were doing (samples): {top}")
+    for c in d["consumers"]:
+        print(f"  {c['pod']}: {fmt(c['cores'])} cores (limit 0.5), throttled in {fmt(c['throttled_pct'], '.0f')}% "
+              f"of CPU periods; {c['messages']:,} messages, {c['inserts']:,} INSERTs, {c['db_commits']:,} DB commits; "
+              f"per message: insert {fmt(c['insert_ms_per_msg'])} ms, DB commit {fmt(c['db_commit_ms_per_msg'])} ms, "
+              f"Kafka commit {fmt(c['kafka_commit_ms_per_msg'], '.3f')} ms")  # fmt: skip
 
 
 def wait_for_api(api: str, seconds: float = 60) -> None:
@@ -236,13 +365,16 @@ def send(records: list[dict], workers: int) -> tuple[set[str], float, dict]:
     return {r.payment_id for r in results if r.status == 202}, seconds, summarize(results)
 
 
-def wait_stored(conn, tag: str, want: int, idle_limit: float) -> float:
+def wait_stored(conn, tag: str, want: int, idle_limit: float, first: list | None = None) -> float:
     """Poll until `want` distinct payments of this run are stored, or no progress
-    for idle_limit seconds. Returns the monotonic time it stopped."""
+    for idle_limit seconds. Returns the monotonic time it stopped. If `first` is
+    given, the monotonic time the first payment was seen stored is appended to it."""
     last, last_change = -1, time.monotonic()
     while True:
         rows, distinct = stored(conn, tag)
         now = time.monotonic()
+        if first is not None and not first and distinct > 0:
+            first.append(now)
         if distinct >= want:
             return now
         if rows != last:
@@ -296,14 +428,37 @@ def backlog_run(n: int, replicas: int, workers: int, idle_limit: float) -> dict:
         lag = kafka_lag()
         print(f"  Kafka backlog before scaling: {lag if lag is not None else 'n/a'} messages")
         t0 = time.monotonic()
+        sampler = Sampler(t0)
+        sampler.start()
         scale(replicas, wait=False)
-        t_end = wait_stored(conn, tag, len(accepted), idle_limit)
+        first: list[float] = []
+        t_end = wait_stored(conn, tag, len(accepted), idle_limit, first)
+        time.sleep(2.5)  # one more sample after the end, and the consumers' last stats line
+        sampler.stop.set()
+        sampler.join(timeout=30)
         result = {"replicas": replicas, "seconds": t_end - t0, **final_counts(conn, tag, accepted)}
     finally:
         conn.close()
     result["rate"] = result["stored"] / result["seconds"]
     print(f"  {replicas} replica(s): all stored {result['seconds']:.1f}s after scaling "
           f"({result['rate']:,.0f} payments/s); lost {result['lost']:,}, duplicated {result['duplicated']:,}")  # fmt: skip
+    t_first = (first[0] - t0) if first else None
+    t_last = t_end - t0
+    drain = (t_last - t_first) if t_first is not None else None
+    conns = [(c, a) for t, c, a in sampler.conns if t_first is not None and t_first <= t <= t_last]
+    diag = {
+        "seconds": result["seconds"],
+        "startup_s": t_first,
+        "drain_s": drain,
+        "drain_rate": result["stored"] / drain if drain else None,
+        "pg_cores": cores_between(sampler.pg_cpu, t_first, t_last) if t_first is not None else None,
+        "conns_max": max((c for c, _ in conns), default=0),
+        "active_mean": statistics.mean(a for _, a in conns) if conns else None,
+        "waits": sampler.waits,
+        "consumers": [consumer_report(p, s, t_first or 0, t_last) for p, s in sorted(sampler.pod_cpu.items())],
+    }
+    print_diagnosis(diag)
+    result["diagnosis"] = diag
     return result
 
 
@@ -412,6 +567,7 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=32, help="concurrent HTTP senders")
     p.add_argument("--idle-limit", type=float, default=60)
     p.add_argument("--skip-recovery", action="store_true")
+    p.add_argument("--json", help="also write the results here, as JSON")
     args = p.parse_args()
 
     wait_for_api(API)
@@ -420,6 +576,9 @@ def main() -> None:
     recovery = None if args.skip_recovery else recovery_run(args.payments, args.workers, args.idle_limit)
 
     text = summary(smoke, runs, recovery, args.payments)
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump({"payments": args.payments, "smoke": smoke, "backlog": runs, "recovery": recovery}, f, indent=2)
     print("\n" + text)
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as f:
